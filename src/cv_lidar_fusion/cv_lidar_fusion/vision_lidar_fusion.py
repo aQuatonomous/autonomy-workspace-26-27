@@ -48,8 +48,8 @@ def _track_to_fused(track: TrackedBuoy, class_id: int, class_name: str) -> Fused
 class VisionLidarFusionNode(Node):
     """
     CV-driven fusion: for each CV detection, find closest LiDAR track in that direction
-    (by bearing only). Assign class_id and class_name from CV. Publish all LiDAR tracks
-    as FusedBuoyArray. Distance from camera is not used for matching (available for later).
+    by bearing and range. Assign class_id and class_name from CV. Publish all LiDAR tracks
+    as FusedBuoyArray. This is the basic version of the fusion node
     """
 
     def __init__(self):
@@ -58,6 +58,11 @@ class VisionLidarFusionNode(Node):
         self.declare_parameter('bearing_threshold_rad', 0.15)
         self._bearing_threshold = float(
             self.get_parameter('bearing_threshold_rad').get_parameter_value().double_value
+        )
+
+        self.declare_parameter('range_threshold_meter', 0.1)
+        self._range_threshold = float(
+            self.get_parameter('range_threshold_meter').get_parameter_value().double_value
         )
 
         self._latest_cv_detections: List[Dict] = []
@@ -108,7 +113,7 @@ class VisionLidarFusionNode(Node):
     def _run_fusion(self, msg: TrackedBuoyArray) -> None:
         """
         CV-driven: for each CV detection, find the closest LiDAR track in that direction
-        by bearing only. Assign that track the CV class_id and class_name.
+        by bearing and distance. Assign that track the CV class_id and class_name.
         Unmatched tracks get class_id=CLASS_ID_UNKNOWN, class_name="unknown".
         """
         out = FusedBuoyArray()
@@ -119,7 +124,7 @@ class VisionLidarFusionNode(Node):
             self._fused_pub.publish(out)
             return
 
-        # Build CV candidates: (cv_bearing_rad, class_id, class_name, score)
+        # Build CV candidates: NEW: (cv_bearing_rad, cv_range, class_id, class_name, score)
         # CV bearing_deg: 0=forward, -left, +right. LiDAR: 0=+X, +left. So cv_bearing_rad = -rad(deg).
         cv_candidates: List[Tuple[float, int, str, float]] = []
         for d in self._latest_cv_detections:
@@ -140,29 +145,45 @@ class VisionLidarFusionNode(Node):
                     throttle_duration_sec=5.0
                 )
                 continue
+            range_meter = d.get('distance_m')
+            if range_meter is None:
+                self.get_logger().warn(
+                    f'CV detection skipped: missing distance (class_id={cid}, class_name={class_name})',
+                    throttle_duration_sec=5.0
+                )
+                continue
             cv_bearing = -math.radians(float(bearing_deg))
+            cv_range = range_meter
             score = float(d.get('score', 0.0))
-            cv_candidates.append((cv_bearing, cid, class_name, score))
+            cv_candidates.append((cv_bearing, cv_range, cid, class_name, score))
 
         # For each CV detection, find closest LiDAR track in that direction (bearing only)
         # track_id -> (class_id, class_name, best_bearing_diff)
         assigned: Dict[int, Tuple[int, str, float]] = {}
 
-        for cv_bearing, class_id, class_name, score in cv_candidates:
+        for cv_bearing, cv_range, class_id, class_name, score in cv_candidates:
             best_track_id = None
             best_bearing_diff = self._bearing_threshold + 1.0
+            best_range_diff = self._range_threshold + 0.5
 
             for track in msg.buoys:
                 bearing_diff = abs(cv_bearing - track.bearing)
+                range_diff = abs(cv_range - track.range)
                 if bearing_diff > self._bearing_threshold:
                     continue
-                if bearing_diff < best_bearing_diff:
+                if range_diff > self._range_threshold:
+                    continue
+                if bearing_diff < best_bearing_diff & range_diff < best_range_diff:
                     best_bearing_diff = bearing_diff
+                    best_range_diff = range_diff
                     best_track_id = track.id
 
             if best_track_id is not None:
                 if best_track_id not in assigned or best_bearing_diff < assigned[best_track_id][2]:
-                    assigned[best_track_id] = (class_id, class_name, best_bearing_diff)
+                    assigned[best_track_id] = (class_id, class_name, best_bearing_diff, best_range_diff)
+
+        # NEW (MUST BE REVIEWED): Added range threshold for improved classification on objects
+        # within the same bearing. 
 
         # Build output: every LiDAR track with assigned class or unknown
         for track in msg.buoys:
